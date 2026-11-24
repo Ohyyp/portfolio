@@ -10,13 +10,10 @@ from pathlib import Path
 from allocation import (
     AccountState,
     allocate_core,
+    allocate_satellite,
     apply_portfolio_leverage,
-    calculate_satellite_targets,
-    compute_holding_values,
-    compute_target_holding_values,
-    determine_buy_shares,
-    distribute_shares,
     enforce_minimum_leverage,
+    equity_owners,
 )
 from configuration import ZERO, Config, ConfigError, get_all_tickers, load_config
 from market_data import MarketDataError, fetch_market_data
@@ -25,7 +22,9 @@ from reporting import print_report
 
 def run(config: Config, *, shareable: bool = False) -> None:
     market_data = fetch_market_data(get_all_tickers(config))
-    configured_etfs = dict.fromkeys((*config.core, *config.substitutions, *config.substitutions.values()))
+    configured_etfs = dict.fromkeys(
+        (*config.strategy.core, *config.instruments.substitutions, *config.instruments.substitutions.values())
+    )
     type_mismatches = [ticker for ticker in configured_etfs if ticker in market_data and not market_data[ticker].is_etf]
     if type_mismatches:
         symbols = ", ".join(type_mismatches)
@@ -36,23 +35,23 @@ def run(config: Config, *, shareable: bool = False) -> None:
         for ticker in type_mismatches:
             market_data[ticker] = replace(market_data[ticker], quote_type="ETF", market_cap=None, year_change=None)
     account_states = [
-        AccountState(account_name, broker_name, account, market_data)
-        for broker_name, accounts in config.broker.items()
+        AccountState(account_name, broker_name, account, market_data, config.instruments.futures)
+        for broker_name, accounts in config.accounts.items()
         for account_name, account in accounts.items()
     ]
+    equity_owners(account_states, market_data)
     apply_portfolio_leverage(account_states)
-    total_money = sum((state.base_money + state.leverage_limit for state in account_states), ZERO)
+    total_money = sum(
+        (state.base_money + max(state.leverage_limit, -state.free_cash) for state in account_states), ZERO
+    )
+    total_money += sum((future.exposure for state in account_states for future in state.futures), ZERO)
     if sum((state.base_money for state in account_states), ZERO) <= ZERO:
         raise ConfigError("Total portfolio base equity must be greater than zero")
 
-    targets = calculate_satellite_targets(config, total_money)
-    holding_values = compute_holding_values(account_states, market_data)
-    target_holding_values = compute_target_holding_values(config.satellite, holding_values, config.substitutions)
-    purchases = determine_buy_shares(targets, target_holding_values, market_data)
-    distribute_shares(purchases, account_states, market_data, config.substitutions)
-    targets.update(allocate_core(account_states, config.core, market_data, config.substitutions))
+    targets = allocate_satellite(account_states, config, market_data, total_money)
+    targets.update(allocate_core(account_states, config.strategy.core, market_data, config.instruments.substitutions))
     enforce_minimum_leverage(account_states, config, market_data, targets)
-    print_report(account_states, market_data, substitutions=config.substitutions, shareable=shareable)
+    print_report(account_states, market_data, substitutions=config.instruments.substitutions, shareable=shareable)
 
 
 def build_parser() -> argparse.ArgumentParser:

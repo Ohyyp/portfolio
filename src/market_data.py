@@ -4,6 +4,7 @@
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
 import yfinance as yf
@@ -26,6 +27,8 @@ class MarketQuote:
     category: str | None = None
     market_cap: Decimal | None = None
     year_change: Decimal | None = None
+    all_time_high: Decimal | None = None
+    ytd_high: Decimal | None = None
 
     @property
     def is_etf(self) -> bool:
@@ -60,6 +63,33 @@ def fetch_name(instrument: yf.Ticker) -> str | None:
         return parse_text(metadata.get("longName")) or parse_text(metadata.get("shortName"))
     except Exception:
         return None
+
+
+def fetch_price_highs(
+    instrument: yf.Ticker, price: Decimal, *, as_of: datetime | None = None
+) -> tuple[Decimal | None, Decimal | None]:
+    try:
+        history = instrument.history(
+            period="max", interval="1d", auto_adjust=True, back_adjust=False, actions=False, prepost=False
+        )
+        today = (as_of or datetime.now(UTC)).astimezone(history.index.tz or UTC).date()
+        all_time_high = ytd_high = ZERO
+        for timestamp, raw_high in history["High"].items():
+            high = parse_optional_decimal(raw_high)
+            if high is None or high <= ZERO or not isinstance(timestamp, datetime) or timestamp != timestamp:
+                continue
+            day = timestamp.date()
+            if day > today:
+                continue
+            all_time_high = max(all_time_high, high)
+            if day.year == today.year:
+                ytd_high = max(ytd_high, high)
+        return (
+            max(all_time_high, price) if all_time_high > ZERO else None,
+            max(ytd_high, price) if ytd_high > ZERO else None,
+        )
+    except Exception:
+        return None, None
 
 
 def fetch_etf_details(instrument: yf.Ticker, ticker: str) -> tuple[Decimal | None, str | None]:
@@ -118,11 +148,14 @@ def fetch_ticker_quote(ticker: str) -> tuple[MarketQuote, str | None]:
     if quote_type in {None, "UNKNOWN"} and warning is None:
         warning = f"{ticker} has an unknown quote type; treating as stock."
 
+    all_time_high, ytd_high = (None, None) if quote_type == "FUTURE" else fetch_price_highs(instrument, price)
     name = fetch_name(instrument)
     if quote_type == "ETF":
         expense_ratio, category = fetch_etf_details(instrument, ticker)
         market_cap = None
         year_change = None
+    elif quote_type == "FUTURE":
+        expense_ratio = category = market_cap = year_change = None
     else:
         expense_ratio = None
         category = None
@@ -137,6 +170,8 @@ def fetch_ticker_quote(ticker: str) -> tuple[MarketQuote, str | None]:
             category=category,
             market_cap=market_cap,
             year_change=year_change,
+            all_time_high=all_time_high,
+            ytd_high=ytd_high,
         ),
         warning,
     )

@@ -1,18 +1,26 @@
 # Copyright Ohyyp 2026
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-import sys
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 
-from configuration import HUNDRED, ZERO, AccountConfig, Config, ConfigError
+from configuration import CASH, HUNDRED, ZERO, AccountConfig, Config, ConfigError, FutureConfig
 from market_data import MarketQuote
 
-SHARE_QUANTUM = Decimal("0.00001")
 
+@dataclass(frozen=True, slots=True)
+class FuturePosition:
+    symbol: str
+    quote: str
+    target: str
+    contracts: int
+    multiplier: Decimal
+    price: Decimal
 
-def truncate_shares(shares: Decimal) -> Decimal:
-    return shares.quantize(SHARE_QUANTUM, rounding=ROUND_DOWN)
+    @property
+    def exposure(self) -> Decimal:
+        return self.price * self.multiplier * self.contracts
 
 
 class AccountState:
@@ -22,6 +30,7 @@ class AccountState:
         "broker",
         "fixed_holdings",
         "free_cash",
+        "futures",
         "holdings",
         "leverage_amount",
         "leverage_limit",
@@ -36,6 +45,7 @@ class AccountState:
         broker: str,
         config: AccountConfig,
         market_data: Mapping[str, MarketQuote],
+        futures: Mapping[str, FutureConfig] | None = None,
     ) -> None:
         self.name = name
         self.broker = broker
@@ -43,23 +53,31 @@ class AccountState:
         self.leverage_amount = config.leverage_amount or ZERO
         self.leverage_mode = config.leverage_mode
         self.blocked_assets = frozenset(config.blocked_assets)
-        self.holdings = {ticker: truncate_shares(shares) for ticker, shares in config.fixed_assets.items()}
+        self.holdings = {ticker: shares for ticker, shares in config.fixed_assets.items() if ticker != CASH}
         self.fixed_holdings = self.holdings.copy()
+        definitions = futures or {}
+        self.futures = tuple(
+            FuturePosition(
+                symbol,
+                definitions[symbol].quote,
+                definitions[symbol].target,
+                contracts,
+                definitions[symbol].multiplier,
+                market_data[definitions[symbol].quote].price,
+            )
+            for symbol, contracts in config.futures.items()
+        )
 
         fixed_value = sum(
-            shares * market_data[ticker].price for ticker, shares in self.holdings.items() if shares > ZERO
+            (shares * market_data[ticker].price for ticker, shares in self.holdings.items() if shares > ZERO), ZERO
         )
-        configured_money = config.money if config.money is not None else fixed_value
-        self.base_money = max(configured_money, fixed_value)
+        self.base_money = (
+            config.money if config.money is not None else fixed_value + config.fixed_assets.get(CASH, ZERO)
+        )
+        if self.base_money < ZERO:
+            raise ConfigError(f"Net account equity cannot be negative: {broker}.{name}")
         self.leverage_limit = ZERO
         self.free_cash = self.base_money - fixed_value
-
-        if configured_money < fixed_value:
-            print(
-                f"Warning: {broker} {name} fixed holdings exceed configured money; "
-                "using their current value as base equity.",
-                file=sys.stderr,
-            )
 
 
 def apply_portfolio_leverage(account_states: Sequence[AccountState]) -> None:
@@ -78,7 +96,63 @@ def apply_portfolio_leverage(account_states: Sequence[AccountState]) -> None:
 
 
 def calculate_satellite_targets(config: Config, total_money: Decimal) -> dict[str, Decimal]:
-    return {ticker: total_money * percentage / HUNDRED for ticker, percentage in config.satellite.items()}
+    return {ticker: total_money * percentage / HUNDRED for ticker, percentage in config.strategy.satellite.items()}
+
+
+def equity_owners(
+    account_states: Sequence[AccountState], market_data: Mapping[str, MarketQuote]
+) -> dict[str, AccountState]:
+    owners: dict[str, AccountState] = {}
+    for state in account_states:
+        for ticker, shares in state.holdings.items():
+            if shares <= ZERO or market_data[ticker].is_etf:
+                continue
+            if ticker in owners:
+                previous = owners[ticker]
+                raise ConfigError(
+                    f"Equity {ticker} is held in multiple accounts: "
+                    f"{previous.broker}.{previous.name}, {state.broker}.{state.name}"
+                )
+            owners[ticker] = state
+    return owners
+
+
+def share_capacity(state: AccountState, price: Decimal) -> int:
+    available = state.free_cash + state.leverage_limit
+    if available <= ZERO:
+        return 0
+    rounding = ROUND_CEILING if state.leverage_mode == "min" and state.leverage_limit > ZERO else ROUND_DOWN
+    return int((available / price).to_integral_value(rounding=rounding))
+
+
+def allocate_satellite(
+    account_states: Sequence[AccountState],
+    config: Config,
+    market_data: Mapping[str, MarketQuote],
+    total_money: Decimal,
+) -> dict[str, Decimal]:
+    targets = calculate_satellite_targets(config, total_money)
+    holding_values = compute_target_holding_values(
+        targets, compute_holding_values(account_states, market_data), config.instruments.substitutions, account_states
+    )
+    purchases: dict[str, int] = {}
+    for ticker, target in targets.items():
+        equivalents = {
+            ticker,
+            *(source for source, target in config.instruments.substitutions.items() if target == ticker),
+        }
+        held_shares = sum(
+            (state.holdings.get(symbol, ZERO) for state in account_states for symbol in equivalents), ZERO
+        )
+        deficit = max(target - holding_values[ticker], ZERO)
+        shares = max(
+            int((deficit / market_data[ticker].price).to_integral_value(rounding=ROUND_CEILING)),
+            int(held_shares < 1),
+        )
+        if shares:
+            purchases[ticker] = shares
+    distribute_shares(purchases, account_states, market_data, config.instruments.substitutions)
+    return targets
 
 
 def compute_holding_values(
@@ -97,11 +171,16 @@ def compute_target_holding_values(
     targets: Mapping[str, object],
     holding_values: Mapping[str, Decimal],
     substitutions: Mapping[str, str],
+    account_states: Sequence[AccountState] = (),
 ) -> dict[str, Decimal]:
     values = {ticker: holding_values.get(ticker, ZERO) for ticker in targets}
     for substitute, target in substitutions.items():
         if target in values:
             values[target] += holding_values.get(substitute, ZERO)
+    for state in account_states:
+        for future in state.futures:
+            if future.target in values:
+                values[future.target] += future.exposure
     return values
 
 
@@ -128,35 +207,46 @@ def distribute_shares(
     substitutions: Mapping[str, str] | None = None,
 ) -> None:
     substitutions = substitutions or {}
+    owners = equity_owners(account_states, market_data)
     for ticker in purchases:
         price = market_data[ticker].price
         remaining = purchases[ticker]
         equivalent_tickers = {ticker, *(substitute for substitute, target in substitutions.items() if target == ticker)}
         eligible_accounts = [state for state in account_states if ticker not in state.blocked_assets]
-        holders = [
-            state
-            for state in eligible_accounts
-            if any(state.holdings.get(equivalent, ZERO) > ZERO for equivalent in equivalent_tickers)
-        ]
-        non_holders = [state for state in eligible_accounts if state not in holders]
+        if not market_data[ticker].is_etf:
+            if ticker in owners:
+                owner = owners[ticker]
+                candidates = [owner] if owner in eligible_accounts else []
+            else:
+                candidates = (
+                    [max(eligible_accounts, key=lambda state: min(remaining, share_capacity(state, price)))]
+                    if eligible_accounts
+                    else []
+                )
+        else:
+            holders = [
+                state
+                for state in eligible_accounts
+                if any(state.holdings.get(equivalent, ZERO) > ZERO for equivalent in equivalent_tickers)
+            ]
+            non_holders = [state for state in eligible_accounts if state not in holders]
+            candidates = [
+                state
+                for group in (holders, non_holders)
+                for state in sorted(group, key=lambda state: -min(remaining, share_capacity(state, price)))
+            ]
 
-        for state in (*holders, *non_holders):
+        for state in candidates:
             if remaining <= 0:
                 break
-            available = state.free_cash + state.leverage_limit
-            if available <= ZERO:
-                continue
-            capacity = (
-                int((available / price).to_integral_value(rounding=ROUND_CEILING))
-                if state.leverage_mode == "min" and state.leverage_limit > ZERO
-                else int(available / price)
-            )
-            shares = min(remaining, capacity)
+            shares = min(remaining, share_capacity(state, price))
             if shares <= 0:
                 continue
             state.holdings[ticker] = state.holdings.get(ticker, ZERO) + shares
             state.free_cash -= price * shares
             remaining -= shares
+            if not market_data[ticker].is_etf:
+                owners[ticker] = state
 
 
 def calculate_core_targets(
@@ -166,7 +256,7 @@ def calculate_core_targets(
     substitutions: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Decimal], dict[str, Decimal]]:
     holding_values = compute_holding_values(account_states, market_data)
-    target_holding_values = compute_target_holding_values(core, holding_values, substitutions or {})
+    target_holding_values = compute_target_holding_values(core, holding_values, substitutions or {}, account_states)
     remaining_buying_power = sum((max(state.free_cash + state.leverage_limit, ZERO) for state in account_states), ZERO)
     core_value = remaining_buying_power + sum(target_holding_values.values(), ZERO)
     targets = {ticker: target_holding_values[ticker] for ticker, percentage in core.items() if percentage == 0}
@@ -228,19 +318,27 @@ def enforce_minimum_leverage(
     )
     if borrower is None or borrower.free_cash <= -borrower.leverage_limit:
         return
+    owners = equity_owners(account_states, market_data)
+    movable_assets = [
+        ticker
+        for ticker in (
+            *config.strategy.satellite,
+            *(ticker for ticker, weight in config.strategy.core.items() if weight > 0),
+        )
+        if ticker not in borrower.blocked_assets
+    ]
     eligible = [
         ticker
-        for ticker, weight in (*config.satellite.items(), *config.core.items())
-        if weight > 0 and ticker not in borrower.blocked_assets
+        for ticker, weight in (*config.strategy.satellite.items(), *config.strategy.core.items())
+        if weight > 0 and ticker not in borrower.blocked_assets and owners.get(ticker, borrower) is borrower
     ]
-    if not eligible:
-        raise ConfigError("Cannot satisfy minimum borrowing: the borrowing account blocks all positive-weight assets")
-
     relocations = [
         (ticker, state)
-        for ticker in eligible
+        for ticker in movable_assets
         for state in account_states
-        if state is not borrower and state.holdings.get(ticker, ZERO) > state.fixed_holdings.get(ticker, ZERO)
+        if state is not borrower
+        and state.holdings.get(ticker, ZERO) > state.fixed_holdings.get(ticker, ZERO)
+        and market_data[ticker].is_etf
     ]
     for ticker, donor in relocations:
         gap = borrower.free_cash + borrower.leverage_limit
@@ -252,8 +350,16 @@ def enforce_minimum_leverage(
         if borrower.free_cash <= -borrower.leverage_limit:
             return
 
+    if not eligible:
+        raise ConfigError(
+            "Cannot satisfy minimum borrowing: no eligible asset under blocked-purchase and equity-ownership rules"
+        )
+
     grouped_values = compute_target_holding_values(
-        target_values, compute_holding_values(account_states, market_data), config.substitutions
+        target_values,
+        compute_holding_values(account_states, market_data),
+        config.instruments.substitutions,
+        account_states,
     )
 
     def score(ticker: str) -> tuple[bool, Decimal, Decimal]:

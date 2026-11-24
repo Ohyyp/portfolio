@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 from collections.abc import Mapping, Sequence
-from decimal import ROUND_DOWN, ROUND_FLOOR, Decimal
+from decimal import ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
-from allocation import AccountState, compute_holding_values, truncate_shares
+from allocation import AccountState, FuturePosition, compute_holding_values
 from configuration import HUNDRED, ZERO
 from market_data import MarketQuote
 
 MONEY_QUANTUM = Decimal("0.01")
+SHARE_QUANTUM = Decimal("0.001")
 PERCENTAGE_QUANTUM = Decimal("0.01")
 MISSING_VALUE = "—"
 ACCOUNT_TERMS = {"401k": "401(k)", "hsa": "HSA", "ira": "IRA"}
@@ -49,10 +50,9 @@ def partition_holdings(
 
 
 def format_shares(shares: Decimal) -> str:
-    shares = truncate_shares(shares)
     if shares == shares.to_integral_value():
         return str(int(shares))
-    return f"{shares:.5f}"
+    return f"{shares.quantize(SHARE_QUANTUM, rounding=ROUND_HALF_UP):.3f}"
 
 
 def invested_value(state: AccountState, market_data: Mapping[str, MarketQuote]) -> Decimal:
@@ -112,6 +112,14 @@ def format_name(ticker: str, quote: MarketQuote) -> str:
     return escape_markdown(quote.name or ticker)
 
 
+def format_price_highs(quote: MarketQuote) -> str:
+    def drawdown(high: Decimal | None) -> str:
+        return format_ratio(min(quote.price / high - 1, ZERO)) if high is not None and high > ZERO else MISSING_VALUE
+
+    ath = format_money(quote.all_time_high) if quote.all_time_high is not None else MISSING_VALUE
+    return f" {ath} | {drawdown(quote.all_time_high)} | {drawdown(quote.ytd_high)} |"
+
+
 def print_section(
     title: str,
     assets: Mapping[str, Decimal],
@@ -144,12 +152,17 @@ def print_section(
     if title == "ETFs":
         print(
             "| Ticker | Name | Price | Shares | Value | Expense Ratio | Category | "
-            f"Counts Toward |{account_column} Portfolio |"
+            f"Counts Toward |{account_column} Portfolio | ATH | ATH Drawdown | YTD High Drawdown |"
         )
-        print(f"| :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |{account_alignment} ---: |")
+        print(
+            f"| :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |{account_alignment} ---: | ---: | ---: | ---: |"
+        )
     else:
-        print(f"| Ticker | Name | Price | Shares | Value | Market Cap | 1Y Change |{account_column} Portfolio |")
-        print(f"| :--- | :--- | ---: | ---: | ---: | ---: | ---: |{account_alignment} ---: |")
+        print(
+            f"| Ticker | Name | Price | Shares | Value | Market Cap | 1Y Change |{account_column} Portfolio | "
+            "ATH | ATH Drawdown | YTD High Drawdown |"
+        )
+        print(f"| :--- | :--- | ---: | ---: | ---: | ---: | ---: |{account_alignment} ---: | ---: | ---: | ---: |")
 
     for ticker, shares, value in sorted(valued_assets, key=lambda item: item[2], reverse=True):
         quote = market_data[ticker]
@@ -164,17 +177,18 @@ def print_section(
             )
             account_cell = f" {account_percentage} |"
         portfolio_percentage = format_percentage(percentage(value, portfolio_total))
+        highs = format_price_highs(quote)
         if title == "ETFs":
             category = escape_markdown(quote.category) if quote.category else MISSING_VALUE
             target = substitutions.get(ticker, MISSING_VALUE)
             print(
                 f"{common} {format_ratio(quote.expense_ratio)} | {category} | {target} |"
-                f"{account_cell} {portfolio_percentage} |"
+                f"{account_cell} {portfolio_percentage} |{highs}"
             )
         else:
             print(
                 f"{common} {format_market_cap(quote.market_cap)} | {format_ratio(quote.year_change)} |"
-                f"{account_cell} {portfolio_percentage} |"
+                f"{account_cell} {portfolio_percentage} |{highs}"
             )
 
 
@@ -192,25 +206,110 @@ def print_shareable_section(
     section_percentage = sum((percentages[ticker] for ticker, _ in assets), ZERO)
     print(f"**Portfolio:** {format_percentage(section_percentage)}\n")
     if title == "ETFs":
-        print("| Ticker | Name | Price | Expense Ratio | Category | Counts Toward | Portfolio |")
-        print("| :--- | :--- | ---: | ---: | :--- | :--- | ---: |")
+        print(
+            "| Ticker | Name | Price | Expense Ratio | Category | Counts Toward | Portfolio | "
+            "ATH | ATH Drawdown | YTD High Drawdown |"
+        )
+        print("| :--- | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: |")
     else:
-        print("| Ticker | Name | Price | Market Cap | 1Y Change | Portfolio |")
-        print("| :--- | :--- | ---: | ---: | ---: | ---: |")
+        print("| Ticker | Name | Price | Market Cap | 1Y Change | Portfolio | ATH | ATH Drawdown | YTD High Drawdown |")
+        print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 
     for ticker, _ in assets:
         quote = market_data[ticker]
         common = f"| {ticker} | {format_name(ticker, quote)} | {format_money(quote.price)} |"
         portfolio_percentage = format_percentage(percentages[ticker])
+        highs = format_price_highs(quote)
         if title == "ETFs":
             category = escape_markdown(quote.category) if quote.category else MISSING_VALUE
             target = substitutions.get(ticker, MISSING_VALUE)
-            print(f"{common} {format_ratio(quote.expense_ratio)} | {category} | {target} | {portfolio_percentage} |")
+            print(
+                f"{common} {format_ratio(quote.expense_ratio)} | {category} | {target} | "
+                f"{portfolio_percentage} |{highs}"
+            )
         else:
             print(
                 f"{common} {format_market_cap(quote.market_cap)} | {format_ratio(quote.year_change)} | "
-                f"{portfolio_percentage} |"
+                f"{portfolio_percentage} |{highs}"
             )
+
+
+def print_exposure_report(
+    states: Sequence[AccountState],
+    market_data: Mapping[str, MarketQuote],
+    substitutions: Mapping[str, str],
+    portfolio_total: Decimal,
+    *,
+    shareable: bool = False,
+    account: bool = False,
+) -> None:
+    equity = sum((account_value(state, market_data) for state in states), ZERO)
+    debt = sum((borrowed_amount(state) for state in states), ZERO)
+    securities = sum((invested_value(state, market_data) for state in states), ZERO)
+    futures = [future for state in states for future in state.futures]
+    notional = sum((future.exposure for future in futures), ZERO)
+    heading = "##" if shareable else "###"
+
+    def rate(value: Decimal) -> str:
+        return format_percentage(percentage(value, equity)) if equity > ZERO else MISSING_VALUE
+
+    print(f"\n{heading} Assets and Exposure\n")
+    print("| Metric | Equity % |" if shareable else "| Metric | Amount | Equity % |")
+    print("| :--- | ---: |" if shareable else "| :--- | ---: | ---: |")
+    for label, value in (
+        ("Net equity", equity),
+        ("Total assets", equity + debt),
+        ("Borrowing / equity", debt),
+        ("Futures exposure", notional),
+        ("Exposure / equity", securities + notional),
+    ):
+        amount = "" if shareable else f" {format_money(value)} |"
+        print(f"| {label} |{amount} {rate(value)} |")
+    if not futures:
+        return
+
+    print(f"\n{heading} Futures\n")
+    private_columns = "" if shareable else " Contracts | Notional |"
+    account_column = " Account |" if account else ""
+    print(f"| Symbol | Quote | Price | Multiplier | Counts Toward |{private_columns}{account_column} Portfolio |")
+    print(
+        "| :--- | :--- | ---: | ---: | :--- |"
+        + ("" if shareable else " ---: | ---: |")
+        + (" ---: |" if account else "")
+        + " ---: |"
+    )
+    grouped: dict[str, tuple[FuturePosition, int]] = {}
+    for future in futures:
+        previous = grouped.get(future.symbol)
+        contracts = future.contracts + (previous[1] if previous else 0)
+        grouped[future.symbol] = (future, contracts)
+    for symbol, (future, contracts) in grouped.items():
+        value = future.price * future.multiplier * contracts
+        private = "" if shareable else f" {contracts} | {format_money(value)} |"
+        account_cell = f" {rate(value)} |" if account else ""
+        print(
+            f"| {escape_markdown(symbol)} | {escape_markdown(future.quote)} | {format_money(future.price)} | "
+            f"{future.multiplier} | {escape_markdown(future.target)} |{private}{account_cell} "
+            f"{format_percentage(percentage(value, portfolio_total))} |"
+        )
+
+    targets: dict[str, Decimal] = {}
+    for ticker, value in compute_holding_values(states, market_data).items():
+        if value > ZERO:
+            target = substitutions.get(ticker, ticker)
+            targets[target] = targets.get(target, ZERO) + value
+    for future in futures:
+        targets[future.target] = targets.get(future.target, ZERO) + future.exposure
+    print(f"\n{heading} Exposure by Target\n")
+    print("| Target |" + ("" if shareable else " Exposure |") + account_column + " Portfolio |")
+    print("| :--- |" + ("" if shareable else " ---: |") + (" ---: |" if account else "") + " ---: |")
+    for target, value in sorted(targets.items(), key=lambda item: (-item[1], item[0])):
+        amount = "" if shareable else f" {format_money(value)} |"
+        account_cell = f" {rate(value)} |" if account else ""
+        print(
+            f"| {escape_markdown(target)} |{amount}{account_cell} "
+            f"{format_percentage(percentage(value, portfolio_total))} |"
+        )
 
 
 def print_shareable_report(
@@ -244,12 +343,23 @@ def print_shareable_report(
             if leveraged_account.leverage_rate > 0
             else format_percentage(budget_rate)
         )
-        actual_rate = percentage(borrowed_amount(leveraged_account), portfolio_base_money)
+        actual_rate = percentage(sum((borrowed_amount(state) for state in account_states), ZERO), portfolio_base_money)
         mode = "minimum" if leveraged_account.leverage_mode == "min" else "maximum"
         summary.append(f"**Leverage:** {budget_label} {mode} / {format_percentage(actual_rate)} used")
+    elif any(borrowed_amount(state) > ZERO for state in account_states):
+        portfolio_base_money = sum((state.base_money for state in account_states), ZERO)
+        actual_rate = percentage(sum((borrowed_amount(state) for state in account_states), ZERO), portfolio_base_money)
+        summary.append(f"**Leverage:** {format_percentage(actual_rate)} used")
     print(" · ".join(summary))
     print_shareable_section("ETFs", etfs, percentage_by_ticker, market_data, substitutions)
     print_shareable_section("Equities", equities, percentage_by_ticker, market_data, substitutions)
+    print_exposure_report(
+        account_states,
+        market_data,
+        substitutions,
+        sum((account_value(state, market_data) for state in account_states), ZERO),
+        shareable=True,
+    )
 
 
 def print_report(
@@ -284,6 +394,7 @@ def print_report(
     etfs, equities = partition_holdings(portfolio_holdings, market_data)
     print_section("ETFs", etfs, market_data, None, portfolio_total, substitutions)
     print_section("Equities", equities, market_data, None, portfolio_total, substitutions)
+    print_exposure_report(account_states, market_data, substitutions, portfolio_total)
 
     for state, account_total in zip(account_states, account_totals, strict=True):
         broker = format_identifier(state.broker)
@@ -302,6 +413,8 @@ def print_report(
                     f"**Borrowed:** {format_money(borrowed_amount(state))}",
                 )
             )
+        elif borrowed_amount(state) > ZERO:
+            summary.append(f"**Borrowed:** {format_money(borrowed_amount(state))}")
         if state.blocked_assets:
             summary.append(f"**Blocked purchases:** {', '.join(sorted(state.blocked_assets))}")
         print(" · ".join(summary))
@@ -309,3 +422,4 @@ def print_report(
         etfs, equities = partition_holdings(state.holdings, market_data)
         print_section("ETFs", etfs, market_data, account_total, portfolio_total, substitutions)
         print_section("Equities", equities, market_data, account_total, portfolio_total, substitutions)
+        print_exposure_report([state], market_data, substitutions, portfolio_total, account=True)

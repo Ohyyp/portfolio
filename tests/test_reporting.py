@@ -3,10 +3,12 @@
 
 from decimal import Decimal
 
+import pytest
+
 from allocation import AccountState, apply_portfolio_leverage, distribute_shares
 from configuration import AccountConfig
 from market_data import MarketQuote
-from reporting import format_money, print_report
+from reporting import format_money, format_price_highs, format_shares, print_report
 
 
 def quote(price: str, quote_type: str | None = "EQUITY") -> MarketQuote:
@@ -15,6 +17,81 @@ def quote(price: str, quote_type: str | None = "EQUITY") -> MarketQuote:
 
 def test_money_format_does_not_expose_negative_zero() -> None:
     assert format_money(Decimal("-0.001")) == "$0.00"
+
+
+@pytest.mark.parametrize("kind", ["ETF", "EQUITY"])
+@pytest.mark.parametrize("shareable", [False, True])
+def test_peak_prices_and_current_drawdowns_appear_in_both_report_modes(capsys, kind, shareable) -> None:
+    market = {
+        "ASSET": MarketQuote(price=Decimal(80), quote_type=kind, all_time_high=Decimal(200), ytd_high=Decimal(100))
+    }
+    state = AccountState("private_account", "private_broker", AccountConfig(fixed_assets={"ASSET": 1}), market)
+
+    print_report([state], market, shareable=shareable)
+
+    report = capsys.readouterr().out
+    headers = [line for line in report.splitlines() if line.startswith("| Ticker |")]
+    rows = [line for line in report.splitlines() if line.startswith("| ASSET |")]
+    assert all("| ATH | ATH Drawdown | YTD High Drawdown |" in header for header in headers)
+    assert len(rows) == (1 if shareable else 2)
+    for row, header in zip(rows, headers, strict=True):
+        assert row.endswith("| $200.00 | -60.00% | -20.00% |")
+        assert row.count("|") == header.count("|")
+    assert state.holdings == {"ASSET": Decimal(1)}
+    assert state.base_money == 80
+    if shareable:
+        assert "Private Account" not in report
+        assert "| Shares |" not in report
+
+
+@pytest.mark.parametrize(
+    "ath, ytd, expected",
+    [
+        (None, None, " — | — | — |"),
+        ("100", None, " $100.00 | -20.00% | — |"),
+        ("80", "80", " $80.00 | 0.00% | 0.00% |"),
+        ("100", "90", " $100.00 | -20.00% | -11.11% |"),
+    ],
+)
+def test_peak_formatting_handles_missing_history_and_current_peaks(ath, ytd, expected) -> None:
+    result = format_price_highs(
+        MarketQuote(
+            Decimal(80), "EQUITY", all_time_high=Decimal(ath) if ath else None, ytd_high=Decimal(ytd) if ytd else None
+        )
+    )
+    assert result == expected
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("0", "0"),
+        ("2", "2"),
+        ("1.234567", "1.235"),
+        ("1.2345", "1.235"),
+        ("1.2344", "1.234"),
+        ("1.9999", "2.000"),
+        ("0.0004", "0.000"),
+    ],
+)
+def test_share_formatting_rounds_only_the_display_to_three_decimals(value, expected) -> None:
+    assert format_shares(Decimal(value)) == expected
+
+
+def test_share_display_precision_does_not_change_values_or_aggregate_holdings(capsys) -> None:
+    market = {"FUND": quote("10000", "ETF")}
+    states = [
+        AccountState(name, "broker", AccountConfig(fixed_assets={"FUND": "0.0004"}), market)
+        for name in ("first", "second")
+    ]
+
+    print_report(states, market)
+
+    portfolio, accounts = capsys.readouterr().out.split("## Broker · First\n", maxsplit=1)
+    assert "| FUND | FUND | $10,000.00 | 0.001 | $8.00 |" in portfolio
+    assert "| FUND | FUND | $10,000.00 | 0.000 | $4.00 |" in accounts
+    assert all(state.holdings["FUND"] == Decimal("0.0004") for state in states)
+    assert all(state.base_money == 4 for state in states)
 
 
 def test_report_treats_non_etf_quote_types_as_equities(capsys) -> None:
@@ -82,7 +159,7 @@ def test_report_includes_cash_in_final_values_and_percentages(capsys) -> None:
     report = capsys.readouterr().out
     assert report.count("**Equity:** $1.50") == 2
     assert "**Cash:** $0.50" in report
-    assert "| FUND | FUND | $3.00 | 0.33333 | $0.99 |" in report
+    assert "| FUND | FUND | $3.00 | 0.333 | $0.99 |" in report
     assert "**Section value:** $0.99" in report
     assert "66.67%" in report
 
@@ -116,15 +193,15 @@ def test_report_aggregates_positions_across_accounts_and_preserves_account_detai
     first, second = account_reports.split("## Broker · Second\n", maxsplit=1)
     assert "## Portfolio\n" in portfolio
     assert "**Equity:** $1,000.00 · **Gross exposure:** 27.63% · **Cash:** $723.74" in portfolio
-    assert "| FUND | FUND | $10.00 | 3.62567 | $36.25 | — | — | — | 3.63% |" in portfolio
+    assert "| FUND | FUND | $10.00 | 3.626 | $36.25 | — | — | — | 3.63% |" in portfolio
     assert "| STOCK | STOCK | $20.00 | 7 | $140.00 | — | — | 14.00% |" in portfolio
     assert "| OLD | OLD | $25.00 | 2 | $50.00 | — | — | NEW | 5.00% |" in portfolio
     assert "| NEW | NEW | $50.00 | 1 | $50.00 | — | — | — | 5.00% |" in portfolio
     assert portfolio.count("| FUND |") == 1
     assert "| Account |" not in portfolio
     assert "**Account:**" not in portfolio
-    assert "| FUND | FUND | $10.00 | 1.12567 | $11.25 | — | — | — | 2.25% | 1.13% |" in first
-    assert "| FUND | FUND | $10.00 | 2.50000 | $25.00 | — | — | — | 5.00% | 2.50% |" in second
+    assert "| FUND | FUND | $10.00 | 1.126 | $11.25 | — | — | — | 2.25% | 1.13% |" in first
+    assert "| FUND | FUND | $10.00 | 2.500 | $25.00 | — | — | — | 5.00% | 2.50% |" in second
 
 
 def test_portfolio_summary_accounts_for_borrowing_without_double_counting(capsys) -> None:
@@ -253,20 +330,23 @@ def test_shareable_report_apportions_rounding_to_exactly_one_hundred(capsys) -> 
     assert "**Cash:** 0.00%" in report
 
 
-def test_shareable_report_does_not_confuse_a_cash_ticker_with_cash(capsys) -> None:
-    market = {"CASH": quote("25")}
+@pytest.mark.parametrize("shareable", [False, True])
+def test_fixed_cash_is_reported_as_cash_not_a_security_row(capsys, shareable) -> None:
+    market = {"STOCK": quote("25")}
     account = AccountState(
         "account",
         "broker",
-        AccountConfig(money=100, fixed_assets={"CASH": 1}),
+        AccountConfig(fixed_assets={"STOCK": 1, "CASH": 75}),
         market,
     )
 
-    print_report([account], market, shareable=True)
+    print_report([account], market, shareable=shareable)
 
     report = capsys.readouterr().out
-    assert "| CASH | CASH | $25.00 | — | — | 25.00% |" in report
-    assert "**Cash:** 75.00%" in report
+    assert "| CASH |" not in report
+    assert "| STOCK |" in report
+    expected_cash = "**Cash:** 75.00%" if shareable else "**Cash:** $75.00"
+    assert expected_cash in report
 
 
 def test_report_marks_account_percentages_undefined_for_zero_equity(capsys) -> None:
@@ -329,3 +409,17 @@ def test_reports_show_which_target_a_substitute_counts_toward(capsys) -> None:
 
     assert "| OLD | OLD | $100.00 | 1 | $100.00 | — | — | NEW |" in full_report
     assert "| OLD | OLD | $100.00 | — | — | NEW | 100.00% |" in shareable_report
+
+
+def test_reports_preserve_existing_debt_without_new_borrowing_settings(capsys) -> None:
+    market = {"CORE": quote("10", "ETF")}
+    account = AccountState("account", "broker", AccountConfig(money=100, fixed_assets={"CORE": 12}), market)
+    print_report([account], market)
+    full = capsys.readouterr().out
+    assert "**Equity:** $100.00" in full
+    assert "**Borrowed:** $20.00" in full
+    print_report([account], market, shareable=True)
+    public = capsys.readouterr().out
+    assert "**Leverage:** 20.00% used" in public
+    assert "**Cash:** -20.00%" in public
+    assert "**Borrowed:**" not in public
