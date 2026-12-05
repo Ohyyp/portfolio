@@ -16,15 +16,13 @@ dependencies = [
 
 [project.scripts]
 portfolio-allocator = "portfolio_allocator:main"
+portfolio-sync = "portfolio_sync:main"
 
 [dependency-groups]
 dev = [
     "pytest",
-    "ruff==0.16.4",
+    "ruff",
 ]
-
-[tool.uv]
-required-version = "==0.12.6"
 
 [tool.pytest.ini_options]
 addopts = ["--strict-config", "--strict-markers"]
@@ -33,10 +31,13 @@ testpaths = ["tests"]
 [tool.setuptools]
 package-dir = {"" = "src"}
 py-modules = [
-    "allocation",
-    "configuration",
     "market_data",
     "portfolio_allocator",
+]
+packages = [
+    "allocation",
+    "configuration",
+    "portfolio_sync",
     "reporting",
 ]
 
