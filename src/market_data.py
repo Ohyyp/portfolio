@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 import sys
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -35,14 +36,11 @@ class MarketQuote:
         return self.quote_type == "ETF"
 
 
-def parse_price(ticker: str, value: object) -> Decimal:
+def _safe[T](fn: Callable[[], T]) -> T | None:
     try:
-        price = Decimal(str(value))
-    except (InvalidOperation, ValueError) as error:
-        raise MarketDataError(f"{ticker} returned an invalid price: {value!r}") from error
-    if not price.is_finite() or price <= ZERO:
-        raise MarketDataError(f"{ticker} returned a non-positive price: {value!r}")
-    return price
+        return fn()
+    except Exception:
+        return None
 
 
 def parse_optional_decimal(value: object) -> Decimal | None:
@@ -53,16 +51,34 @@ def parse_optional_decimal(value: object) -> Decimal | None:
     return result if result.is_finite() else None
 
 
+def parse_price(ticker: str, value: object) -> Decimal:
+    price = parse_optional_decimal(value)
+    if price is None:
+        raise MarketDataError(f"{ticker} returned an invalid price: {value!r}")
+    if price <= ZERO:
+        raise MarketDataError(f"{ticker} returned a non-positive price: {value!r}")
+    return price
+
+
 def parse_text(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def fetch_name(instrument: yf.Ticker) -> str | None:
-    try:
-        metadata = instrument.history_metadata
-        return parse_text(metadata.get("longName")) or parse_text(metadata.get("shortName"))
-    except Exception:
-        return None
+def resolve_realtime_price(instrument: yf.Ticker, regular_price: Decimal) -> Decimal:
+    info = _safe(lambda: instrument.info)
+    if not isinstance(info, Mapping):
+        return regular_price
+    best_ts = parse_optional_decimal(info.get("regularMarketTime"))
+    if best_ts is None:
+        return regular_price
+    best_price = regular_price
+    for price_key, time_key in (("preMarketPrice", "preMarketTime"), ("postMarketPrice", "postMarketTime")):
+        ext_price = parse_optional_decimal(info.get(price_key))
+        ext_ts = parse_optional_decimal(info.get(time_key))
+        if ext_price is not None and ext_price > ZERO and ext_ts is not None and ext_ts > best_ts:
+            best_ts = ext_ts
+            best_price = ext_price
+    return best_price
 
 
 def fetch_price_highs(
@@ -93,36 +109,14 @@ def fetch_price_highs(
 
 
 def fetch_etf_details(instrument: yf.Ticker, ticker: str) -> tuple[Decimal | None, str | None]:
-    try:
-        fund_data = instrument.funds_data
-    except Exception:
+    fund_data = _safe(lambda: instrument.funds_data)
+    if fund_data is None:
         return None, None
-    try:
-        category = parse_text(fund_data.fund_overview.get("categoryName"))
-    except Exception:
-        category = None
-    try:
-        operations = fund_data.fund_operations
-        expense_ratio = parse_optional_decimal(operations.at["Annual Report Expense Ratio", ticker])
-    except Exception:
-        expense_ratio = None
-    if expense_ratio is not None and expense_ratio < ZERO:
-        expense_ratio = None
-    return expense_ratio, category
-
-
-def fetch_stock_details(fast_info: object) -> tuple[Decimal | None, Decimal | None]:
-    try:
-        market_cap = parse_optional_decimal(fast_info.get("marketCap"))
-    except Exception:
-        market_cap = None
-    try:
-        year_change = parse_optional_decimal(fast_info.get("yearChange"))
-    except Exception:
-        year_change = None
-    if market_cap is not None and market_cap <= ZERO:
-        market_cap = None
-    return market_cap, year_change
+    category = _safe(lambda: parse_text(fund_data.fund_overview.get("categoryName")))
+    expense_ratio = _safe(
+        lambda: parse_optional_decimal(fund_data.fund_operations.at["Annual Report Expense Ratio", ticker])
+    )
+    return (None if expense_ratio is not None and expense_ratio < ZERO else expense_ratio), category
 
 
 def fetch_ticker_quote(ticker: str) -> tuple[MarketQuote, str | None]:
@@ -138,9 +132,7 @@ def fetch_ticker_quote(ticker: str) -> tuple[MarketQuote, str | None]:
     warning = None
     try:
         raw_quote_type = fast_info.get("quoteType")
-        quote_type = (
-            raw_quote_type.strip().upper() if isinstance(raw_quote_type, str) and raw_quote_type.strip() else None
-        )
+        quote_type = parse_text(raw_quote_type.upper()) if isinstance(raw_quote_type, str) else None
     except Exception as error:
         quote_type = None
         warning = f"{ticker} quote type request failed: {error}; treating as stock."
@@ -148,18 +140,24 @@ def fetch_ticker_quote(ticker: str) -> tuple[MarketQuote, str | None]:
     if quote_type in {None, "UNKNOWN"} and warning is None:
         warning = f"{ticker} has an unknown quote type; treating as stock."
 
+    if quote_type not in {"FUTURE", "CRYPTOCURRENCY"}:
+        price = resolve_realtime_price(instrument, price)
     all_time_high, ytd_high = (None, None) if quote_type == "FUTURE" else fetch_price_highs(instrument, price)
-    name = fetch_name(instrument)
+    name = _safe(
+        lambda: (
+            parse_text(instrument.history_metadata.get("longName"))
+            or parse_text(instrument.history_metadata.get("shortName"))
+        )
+    )
+    expense_ratio = category = market_cap = year_change = None
     if quote_type == "ETF":
         expense_ratio, category = fetch_etf_details(instrument, ticker)
-        market_cap = None
-        year_change = None
-    elif quote_type == "FUTURE":
-        expense_ratio = category = market_cap = year_change = None
-    else:
-        expense_ratio = None
-        category = None
-        market_cap, year_change = fetch_stock_details(fast_info)
+    elif quote_type not in {"FUTURE", "CRYPTOCURRENCY"}:
+        market_cap = _safe(lambda: parse_optional_decimal(fast_info.get("marketCap")))
+        if market_cap is not None and market_cap <= ZERO:
+            market_cap = None
+    if quote_type != "FUTURE":
+        year_change = _safe(lambda: parse_optional_decimal(fast_info.get("yearChange")))
 
     return (
         MarketQuote(
@@ -194,11 +192,8 @@ def fetch_market_data(tickers: set[str], max_workers: int = MAX_FETCH_WORKERS) -
     print(f"Fetching market data for: {', '.join(symbols)}...", file=sys.stderr)
     results: dict[str, MarketQuote] = {}
     errors: list[str] = []
-    worker_count = min(max_workers, MAX_FETCH_WORKERS, len(symbols))
-
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        outcomes = executor.map(fetch_ticker_result, symbols)
-        for ticker, (quote, message) in zip(symbols, outcomes, strict=True):
+    with ThreadPoolExecutor(max_workers=min(max_workers, MAX_FETCH_WORKERS, len(symbols))) as executor:
+        for ticker, (quote, message) in zip(symbols, executor.map(fetch_ticker_result, symbols), strict=True):
             if quote is None:
                 errors.append(message or f"{ticker} market data request failed")
                 continue
@@ -208,5 +203,4 @@ def fetch_market_data(tickers: set[str], max_workers: int = MAX_FETCH_WORKERS) -
 
     if errors:
         raise MarketDataError(f"Unable to fetch required market prices: {'; '.join(errors)}")
-
     return results
