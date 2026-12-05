@@ -20,11 +20,9 @@ from market_data import MarketDataError, fetch_market_data
 from reporting import print_report
 
 
-def run(config: Config, *, shareable: bool = False) -> None:
-    market_data = fetch_market_data(get_all_tickers(config))
-    configured_etfs = dict.fromkeys(
-        (*config.strategy.core, *config.instruments.substitutions, *config.instruments.substitutions.values())
-    )
+def run(config: Config, *, shareable: bool = False, current: bool = False) -> None:
+    market_data = fetch_market_data(get_all_tickers(config, include_targets=not current))
+    configured_etfs = config.configured_etfs()
     type_mismatches = [ticker for ticker in configured_etfs if ticker in market_data and not market_data[ticker].is_etf]
     if type_mismatches:
         symbols = ", ".join(type_mismatches)
@@ -33,11 +31,10 @@ def run(config: Config, *, shareable: bool = False) -> None:
             file=sys.stderr,
         )
         for ticker in type_mismatches:
-            market_data[ticker] = replace(market_data[ticker], quote_type="ETF", market_cap=None, year_change=None)
+            market_data[ticker] = replace(market_data[ticker], quote_type="ETF", market_cap=None)
     account_states = [
         AccountState(account_name, broker_name, account, market_data, config.instruments.futures)
-        for broker_name, accounts in config.accounts.items()
-        for account_name, account in accounts.items()
+        for broker_name, account_name, account in config.iter_accounts()
     ]
     equity_owners(account_states, market_data)
     apply_portfolio_leverage(account_states)
@@ -48,10 +45,19 @@ def run(config: Config, *, shareable: bool = False) -> None:
     if sum((state.base_money for state in account_states), ZERO) <= ZERO:
         raise ConfigError("Total portfolio base equity must be greater than zero")
 
-    targets = allocate_satellite(account_states, config, market_data, total_money)
-    targets.update(allocate_core(account_states, config.strategy.core, market_data, config.instruments.substitutions))
-    enforce_minimum_leverage(account_states, config, market_data, targets)
-    print_report(account_states, market_data, substitutions=config.instruments.substitutions, shareable=shareable)
+    if not current:
+        targets = allocate_satellite(account_states, config, market_data, total_money)
+        targets.update(
+            allocate_core(account_states, config.strategy.core, market_data, config.instruments.substitutions)
+        )
+        enforce_minimum_leverage(account_states, config, market_data, targets)
+    print_report(
+        account_states,
+        market_data,
+        substitutions=config.instruments.substitutions,
+        core_tickers=config.strategy.core,
+        shareable=shareable,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -64,6 +70,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="omit private accounts, position sizes, and portfolio amounts",
     )
+    parser.add_argument(
+        "--current",
+        action="store_true",
+        help="report current holdings without simulating planned purchases",
+    )
     parser.add_argument("config", type=Path, help="path to a TOML configuration file")
     return parser
 
@@ -71,7 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        run(load_config(args.config), shareable=args.shareable)
+        run(load_config(args.config), shareable=args.shareable, current=args.current)
     except (ConfigError, MarketDataError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
